@@ -16,6 +16,13 @@ import {
   discoveredSince, outOfStockSince, getStatus,
 } from '../lib/inventory/sync.js';
 
+import { env } from '../lib/env.js';
+
+// Most tests below cover export-bot mode (we own Shopify stock). The default, where Franpos's native
+// Shopify integration owns stock, is covered by the "Shopify owns stock" tests near the end, which
+// switch the flag off for their duration.
+env.inventory.writeShopifyStock = true;
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sampleCsv = fs.readFileSync(path.join(here, '..', 'scripts', 'sample-franpos-inventory.csv'), 'utf8');
 const RUN = Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -402,4 +409,76 @@ test('runSync with an injected source imports and pushes', async () => {
 
   const failing = await runSync({ source: { name: 'x', async listItems() { throw new Error('down'); } }, shopify });
   assert.equal(failing.errors[0].stage, 'listItems');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Default mode: Franpos's Shopify integration owns Shopify stock
+// ---------------------------------------------------------------------------------------------
+
+async function withShopifyOwningStock(fn) {
+  const prev = env.inventory.writeShopifyStock;
+  env.inventory.writeShopifyStock = false;
+  try {
+    return await fn();
+  } finally {
+    env.inventory.writeShopifyStock = prev;
+  }
+}
+
+test('Shopify owns stock: no products created, no quantities written, policies still applied', async () => {
+  await withShopifyOwningStock(async () => {
+    const shopify = createRecordingShopify();
+    await importItems([item('OWN1', 5), item('OWN2', 0)], { source: SRC });
+
+    // Not in Shopify yet: skipped, nothing created (Franpos's integration creates/maps products).
+    const first = await pushToShopify({ skus: [sku('OWN1'), sku('OWN2')], shopify });
+    assert.equal(first.created, 0);
+    assert.equal(first.skipped, 2);
+    assert.equal(first.writeStock, false);
+    assert.equal(shopify.calls.length, 0);
+
+    // Owner decides special order before the product reaches Shopify.
+    await setSourcing(sku('OWN2'), { policy: 'special_order', leadDays: 12 }, null);
+
+    // The product shows up in Shopify (created by Franpos); the mirror links it and keeps the pending push.
+    const fake = {
+      isMock: true,
+      async getProducts({ cursor } = {}) {
+        if (cursor) return { products: [], nextCursor: null };
+        return { nextCursor: null, products: [{ id: `gid://shopify/Product/own2-${RUN}`, handle: `own2-${RUN}`, title: 'Own 2', availableForSale: false, variants: [{ id: `gid://shopify/ProductVariant/own2-${RUN}`, sku: sku('OWN2'), availableForSale: false, quantityAvailable: 0 }] }] };
+      },
+    };
+    await syncFromShopify({ shopify: fake });
+    const linked = await one('SELECT shopify_product_id, shopify_synced_at FROM inventory_items WHERE sku = $1', [sku('OWN2')]);
+    assert.equal(linked.shopify_product_id, `gid://shopify/Product/own2-${RUN}`);
+    assert.equal(linked.shopify_synced_at, null, 'pending policy push survives the mirror');
+
+    shopify.calls.length = 0;
+    const pushed = await pushToShopify({ skus: [sku('OWN2')], shopify });
+    assert.equal(pushed.failed, 0);
+    assert.equal(shopify.calls.filter((c) => c.fn === 'setInventoryQuantity').length, 0, 'never writes stock');
+    assert.equal(shopify.calls.filter((c) => c.fn === 'createProduct').length, 0);
+    assert.equal(shopify.calls.find((c) => c.fn === 'setVariantInventoryPolicy').args.policy, 'CONTINUE');
+    const up = shopify.calls.find((c) => c.fn === 'updateProduct');
+    assert.ok(up.args.tags.includes('special-order'));
+  });
+});
+
+test('Shopify owns stock: inventory_levels webhook going 0 → >0 notifies back-in-stock subscribers', async () => {
+  await withShopifyOwningStock(async () => {
+    const u = await one(
+      `INSERT INTO users (email, handle, display_name) VALUES ($1, $2, 'Inv Tester 2') RETURNING id`,
+      [`invtest_${RUN}_2@example.com`, `invtest_${RUN}_2`],
+    );
+    await importItems([item('HOOK', 0)], { source: SRC });
+    await query(`UPDATE inventory_items SET shopify_inventory_item_id = $2, shopify_available = 0 WHERE sku = $1`, [sku('HOOK'), `gid://shopify/InventoryItem/hook-${RUN}`]);
+    await query('INSERT INTO product_subscriptions (user_id, product_handle, sku) VALUES ($1, $2, $3)', [u.id, `hook-${RUN}`, sku('HOOK')]);
+
+    await applyShopifyInventoryLevel({ inventory_item_id: `hook-${RUN}`, available: 4 });
+    const sub = await one('SELECT notified_at FROM product_subscriptions WHERE user_id = $1', [u.id]);
+    assert.ok(sub.notified_at, 'subscriber notified');
+    const n = await one(`SELECT payload FROM notifications WHERE user_id = $1 AND journey = 'back_in_stock'`, [u.id]);
+    assert.equal(n.payload.sku, sku('HOOK'));
+    await query('DELETE FROM notifications WHERE user_id = $1', [u.id]);
+  });
 });
