@@ -7,9 +7,13 @@
 //   node scripts/franpos-bot/export-inventory.mjs --record   headed (or step screenshots in CI) to discover selectors
 //   node scripts/franpos-bot/export-inventory.mjs --dry-run  export only, do not POST
 //
-// Env: FRANPOS_LOGIN_URL, FRANPOS_USERNAME, FRANPOS_PASSWORD, FRANPOS_EXPORT_CONFIG (JSON selectors; default
-// scripts/franpos-bot/config.example.json), API_URL, INVENTORY_IMPORT_SECRET. Everything DOM-specific lives in
-// the config file so the owner can adjust it without touching code. On failure: exit 1 and out/last-error.png.
+// Env: FRANPOS_LOGIN_URL (default https://my.franpos.com/User/SignIn), FRANPOS_USERNAME, FRANPOS_PASSWORD,
+// FRANPOS_EXPORT_CONFIG (JSON selectors; default scripts/franpos-bot/config.example.json), API_URL,
+// INVENTORY_IMPORT_SECRET. Everything DOM-specific lives in the config file so the owner can adjust it without
+// touching code. On failure: exit 1 and out/last-error.txt (+ last-error.png outside CI).
+//
+// Screenshots and the exported CSV hold back-office data (costs, stock). The repository is public, so in CI
+// (CI=true) no screenshots are taken unless FRANPOS_SCREENSHOTS=1, and the workflow never uploads the CSV.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +21,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const OUT_DIR = path.join(here, 'out');
 export const DEFAULT_CONFIG = path.join(here, 'config.example.json');
+/** The real Franpos merchant back office ("Log In" on franpos.com). */
+export const DEFAULT_LOGIN_URL = 'https://my.franpos.com/User/SignIn';
+
+/** Screenshots are on locally, off in CI (public repo artifacts) unless FRANPOS_SCREENSHOTS=1. */
+const screenshotsAllowed = (env = process.env) => !env.CI || env.FRANPOS_SCREENSHOTS === '1';
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -28,6 +37,12 @@ const DEFAULTS = {
     passwordSelector: "input[name='password'], input[type='password'], #password",
     submitSelector: "button[type='submit'], input[type='submit']",
     successSelector: 'nav, [role=navigation], body',
+    /** Login counts as done once the URL no longer contains this (e.g. "/User/SignIn"). */
+    successUrlExcludes: '',
+    /** Visible when the site asks for a 2-step verification code the bot cannot answer. */
+    challengeSelector: '',
+    /** Visible login error text, quoted in the failure message. */
+    errorSelector: "[role=alert], .alert-danger, .validation-summary-errors, .field-validation-error, .error-message",
     timeoutMs: 45_000,
   },
   report: {
@@ -68,13 +83,14 @@ export function loadConfig(input = process.env.FRANPOS_EXPORT_CONFIG || DEFAULT_
     if (s.action !== 'wait' && s.action !== 'goto' && !s.selector) throw new Error(`report.steps[${i}]: selector required`);
   }
   if (cfg.report.mode === 'download' && !cfg.report.downloadSelector) throw new Error('report.downloadSelector is required in download mode');
+  if (!cfg.login.successSelector && !cfg.login.successUrlExcludes) throw new Error('login.successSelector or login.successUrlExcludes is required');
   return cfg;
 }
 
 /** Env → options. Throws on missing required values unless `partial`. */
 export function readEnv(env = process.env, { partial = false } = {}) {
   const opts = {
-    loginUrl: env.FRANPOS_LOGIN_URL || '',
+    loginUrl: env.FRANPOS_LOGIN_URL || DEFAULT_LOGIN_URL,
     username: env.FRANPOS_USERNAME || '',
     password: env.FRANPOS_PASSWORD || '',
     configPath: env.FRANPOS_EXPORT_CONFIG || DEFAULT_CONFIG,
@@ -82,10 +98,21 @@ export function readEnv(env = process.env, { partial = false } = {}) {
     importSecret: env.INVENTORY_IMPORT_SECRET || '',
   };
   if (!partial) {
-    const missing = ['loginUrl', 'username', 'password'].filter((k) => !opts[k]);
-    if (missing.length) throw new Error(`Missing env: ${missing.map((k) => ({ loginUrl: 'FRANPOS_LOGIN_URL', username: 'FRANPOS_USERNAME', password: 'FRANPOS_PASSWORD' })[k]).join(', ')}`);
+    const missing = missingEnv(opts);
+    if (missing.length) throw new Error(`Missing env: ${missing.join(', ')}`);
   }
   return opts;
+}
+
+/** Names of required settings that are empty. The API pair is only needed when posting (not --dry-run). */
+export function missingEnv(opts, { dryRun = true } = {}) {
+  const need = [
+    ['loginUrl', 'FRANPOS_LOGIN_URL'],
+    ['username', 'FRANPOS_USERNAME'],
+    ['password', 'FRANPOS_PASSWORD'],
+    ...(dryRun ? [] : [['apiUrl', 'API_URL'], ['importSecret', 'INVENTORY_IMPORT_SECRET']]),
+  ];
+  return need.filter(([k]) => !opts[k]).map(([, name]) => name);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -171,16 +198,45 @@ async function runStep(page, step, cfg) {
   }
 }
 
+/**
+ * Resolve once login succeeded (success selector visible, or the URL left the sign-in page). Fails fast with a
+ * clear message when Franpos asks for a 2-step verification code, and quotes any visible login error.
+ */
+async function waitForLogin(page, login) {
+  const timeout = login.timeoutMs;
+  const checks = [];
+  if (login.successSelector) checks.push(page.locator(login.successSelector).first().waitFor({ state: 'visible', timeout }).then(() => 'ok'));
+  if (login.successUrlExcludes) checks.push(page.waitForURL((u) => !u.href.includes(login.successUrlExcludes), { timeout, waitUntil: 'domcontentloaded' }).then(() => 'ok'));
+  if (login.challengeSelector) checks.push(page.locator(login.challengeSelector).first().waitFor({ state: 'visible', timeout }).then(() => 'challenge'));
+  const result = await Promise.any(checks).catch(() => 'timeout');
+  if (result === 'ok') return;
+  if (result === 'challenge') {
+    throw new Error('Franpos asked for a verification code after sign-in (2-step verification). The bot cannot answer it: give the bot its own Franpos staff login with 2-step verification turned off.');
+  }
+  let detail = '';
+  if (login.errorSelector) {
+    detail = await page
+      .locator(login.errorSelector)
+      .filter({ hasText: /\S/ })
+      .first()
+      .innerText({ timeout: 1000 })
+      .then((t) => ` Page says: "${t.trim().slice(0, 200)}".`)
+      .catch(() => '');
+  }
+  throw new Error(`Login did not complete within ${Math.round(timeout / 1000)} s; check FRANPOS_USERNAME / FRANPOS_PASSWORD.${detail}`);
+}
+
 /** In --record mode: dump candidate selectors for inputs, buttons and links so the owner can fill config.json. */
-async function recordElements(page, label, outDir = OUT_DIR) {
+async function recordElements(page, label, outDir = OUT_DIR, screenshots = screenshotsAllowed()) {
   const info = await page.evaluate(() => {
     const desc = (el) => ({
       tag: el.tagName.toLowerCase(),
       type: el.getAttribute('type') || undefined,
       id: el.id || undefined,
       name: el.getAttribute('name') || undefined,
-      text: (el.innerText || el.value || '').trim().slice(0, 60) || undefined,
-      href: el.getAttribute('href') || undefined,
+      // Never record what is typed into inputs (the password field is on the first page).
+      text: (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? (['submit', 'button'].includes(el.type) ? el.value : '') : el.innerText || '').trim().slice(0, 60) || undefined,
+      href: (el.getAttribute('href') || '').split('?')[0] || undefined,
       placeholder: el.getAttribute('placeholder') || undefined,
     });
     return {
@@ -193,7 +249,7 @@ async function recordElements(page, label, outDir = OUT_DIR) {
     };
   });
   fs.writeFileSync(path.join(outDir, `elements-${label}.json`), JSON.stringify(info, null, 2));
-  await page.screenshot({ path: path.join(outDir, `step-${label}.png`), fullPage: true }).catch(() => {});
+  if (screenshots) await page.screenshot({ path: path.join(outDir, `step-${label}.png`), fullPage: true }).catch(() => {});
 }
 
 /**
@@ -212,6 +268,7 @@ export async function runExport({
   outDir = OUT_DIR,
   fetchImpl,
   browserType,
+  screenshots = screenshotsAllowed(),
   log = console.log,
 } = {}) {
   const envOpts = readEnv(process.env, { partial: true });
@@ -232,7 +289,7 @@ export async function runExport({
   const page = await context.newPage();
   page.setDefaultTimeout(cfg.navigationTimeoutMs);
   let step = 'start';
-  const snap = async (label) => record && recordElements(page, label, outDir).catch(() => {});
+  const snap = async (label) => record && recordElements(page, label, outDir, screenshots).catch(() => {});
 
   try {
     // 1. Login
@@ -246,7 +303,7 @@ export async function runExport({
       page.waitForLoadState('domcontentloaded').catch(() => {}),
       page.locator(cfg.login.submitSelector).first().click({ timeout: cfg.login.timeoutMs }),
     ]);
-    await page.locator(cfg.login.successSelector).first().waitFor({ state: 'visible', timeout: cfg.login.timeoutMs });
+    await waitForLogin(page, cfg.login);
     log('[franpos-bot] logged in');
     await snap('2-after-login');
 
@@ -294,9 +351,8 @@ export async function runExport({
     }
     return { csvPath, csvText, rows, filename, summary };
   } catch (err) {
-    const shot = path.join(outDir, 'last-error.png');
-    await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
-    fs.writeFileSync(path.join(outDir, 'last-error.txt'), `${new Date().toISOString()}\nstep: ${step}\nurl: ${page.url()}\n${err.stack || err.message}\n`);
+    if (screenshots) await page.screenshot({ path: path.join(outDir, 'last-error.png'), fullPage: true }).catch(() => {});
+    fs.writeFileSync(path.join(outDir, 'last-error.txt'), `${new Date().toISOString()}\nstep: ${step}\nurl: ${page.url().split('?')[0]}\n${err.stack || err.message}\n`);
     err.step = step;
     err.message = `[${step}] ${err.message}`;
     throw err;
@@ -314,14 +370,23 @@ if (isMain) {
   const args = new Set(process.argv.slice(2));
   const record = args.has('--record');
   const dryRun = args.has('--dry-run') || args.has('--dry');
+  const missing = missingEnv(readEnv(process.env, { partial: true }), { dryRun });
+  if (missing.length) {
+    console.error(`[franpos-bot] FAILED: missing ${missing.join(', ')}.`);
+    console.error(
+      process.env.GITHUB_ACTIONS
+        ? '[franpos-bot] Add them under GitHub → Settings → Secrets and variables → Actions → Repository secrets (see docs/INVENTORY_SYNC.md).'
+        : '[franpos-bot] Set them in the environment (see docs/INVENTORY_SYNC.md).',
+    );
+    process.exit(1);
+  }
   try {
-    readEnv();
     const result = await runExport({ record, dryRun });
     if (result.summary) console.log(JSON.stringify(result.summary.imported ? { imported: { ...result.summary.imported, newSkus: undefined, changedSkus: undefined }, pushed: result.summary.pushed } : result.summary, null, 2));
     if (record) console.log(`[franpos-bot] recorded screenshots + element dumps in ${OUT_DIR}`);
   } catch (err) {
     console.error(`[franpos-bot] FAILED: ${err.message}`);
-    console.error(`[franpos-bot] see ${path.join(OUT_DIR, 'last-error.png')} / last-error.txt`);
+    console.error(`[franpos-bot] details in ${path.join(OUT_DIR, 'last-error.txt')}${screenshotsAllowed() ? ' (+ last-error.png)' : ''}`);
     process.exit(1);
   }
 }

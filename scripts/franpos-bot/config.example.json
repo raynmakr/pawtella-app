@@ -1,28 +1,23 @@
 {
-  "$comment": "Selectors for the Franpos back office. Copy to config.json (or point FRANPOS_EXPORT_CONFIG at it) and adjust after a `--record` run. Comma-separated selectors are tried in order.",
+  "$comment": "Selectors for the real Franpos back office (my.franpos.com). Login selectors were read from the live sign-in page (Dec 2026). The export page is Settings >> Import/Export >> Export (https://my.franpos.com/Export, per Franpos support). The category choice and the Export button on that page can only be confirmed after a signed-in `--record` run; adjust report.steps / downloadSelector then. Comma-separated selectors are tried in order.",
   "login": {
-    "usernameSelector": "input[name='username'], input[name='email'], input[type='email'], #username, #email, input[placeholder*='user' i], input[placeholder*='email' i]",
-    "passwordSelector": "input[name='password'], input[type='password'], #password",
-    "submitSelector": "button[type='submit'], input[type='submit'], button:has-text('Log in'), button:has-text('Login'), button:has-text('Sign in')",
-    "successSelector": "nav, [role='navigation'], a:has-text('Logout'), a:has-text('Sign out'), .dashboard",
+    "usernameSelector": "#auth-email, input[name='email']",
+    "passwordSelector": "#auth-password, input[name='Password']",
+    "submitSelector": "#btnSignin",
+    "successSelector": "",
+    "successUrlExcludes": "/User/SignIn",
+    "challengeSelector": "#btnSendAuthCode:visible, #btnSendMfaAuthCode:visible",
     "timeoutMs": 45000
   },
   "report": {
-    "url": "https://backoffice.example-franpos.com/inventory/report",
+    "url": "https://my.franpos.com/Export",
     "mode": "download",
     "steps": [
-      { "$comment": "Optional clicks/fills/selects before the export, e.g. choosing a location or report type.", "action": "waitFor", "selector": "body" }
+      { "$comment": "Pick the 'Product/Matrix Stock' export (stock quantity per SKU). If the page uses a dropdown instead of a link or tile, change this to { action: 'select', selector, value: { label: '...' } }.", "action": "click", "selector": "text=/Product\\s*\\/\\s*Matrix Stock/i" }
     ],
-    "downloadSelector": "a:has-text('Export'), button:has-text('Export'), a:has-text('CSV'), button:has-text('CSV'), a[download], a[href$='.csv']",
+    "downloadSelector": "button:has-text('Export'), a:has-text('Export'), button:has-text('Download'), a:has-text('Download'), a[href$='.csv']",
     "downloadTimeoutMs": 120000,
-    "table": {
-      "selector": "table",
-      "columnMap": {
-        "$comment": "Optional: rename scraped header text → import column names. Leave empty to keep the page's headers.",
-        "Item": "Item Name",
-        "QOH": "Quantity On Hand"
-      }
-    }
+    "table": { "selector": "table", "columnMap": {} }
   },
   "navigationTimeoutMs": 60000
 }

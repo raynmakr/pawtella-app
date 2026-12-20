@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, readEnv, tableToCsv, postCsv, runExport } from '../scripts/franpos-bot/export-inventory.mjs';
+import { loadConfig, readEnv, missingEnv, tableToCsv, postCsv, runExport, DEFAULT_LOGIN_URL } from '../scripts/franpos-bot/export-inventory.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sampleCsv = fs.readFileSync(path.join(here, '..', 'scripts', 'sample-franpos-inventory.csv'), 'utf8');
@@ -41,6 +41,13 @@ before(async () => {
     const authed = (req.headers.cookie || '').includes('sid=ok');
     if (url.pathname === '/login' && req.method === 'GET') {
       return res.end(page(`<form method="post" action="/login"><input name="user_name" placeholder="User name"><input type="password" name="pwd"><button type="submit">Log in</button></form>`));
+    }
+    // Franpos-style sign-in (my.franpos.com ids) that answers with a 2-step verification prompt.
+    if (url.pathname === '/User/SignIn' && req.method === 'GET') {
+      return res.end(page(`<form method="post" action="/User/SignIn"><input id="auth-email" type="email" name="email"><input id="auth-password" type="password" name="Password"><button id="btnSignin" type="submit">Login</button></form>`));
+    }
+    if (url.pathname === '/User/SignIn' && req.method === 'POST') {
+      return res.end(page(`<form><p>Authorization code</p><input type="number"><button id="btnSendAuthCode" type="submit">Continue</button></form>`));
     }
     if (url.pathname === '/login' && req.method === 'POST') {
       let body = '';
@@ -109,10 +116,12 @@ const fixtureConfig = () => ({
 test('loadConfig applies defaults, strips $comment keys and validates', () => {
   const cfg = loadConfig(path.join(here, '..', 'scripts', 'franpos-bot', 'config.example.json'));
   assert.equal(cfg.report.mode, 'download');
-  assert.ok(cfg.login.usernameSelector.includes('username'));
+  assert.ok(cfg.login.usernameSelector.includes('#auth-email'));
+  assert.equal(cfg.login.successUrlExcludes, '/User/SignIn');
+  assert.equal(cfg.report.url, 'https://my.franpos.com/Export');
   assert.equal(cfg.report.steps[0].$comment, undefined);
-  assert.equal(cfg.report.table.columnMap.$comment, undefined);
-  assert.equal(cfg.report.table.columnMap.QOH, 'Quantity On Hand');
+  assert.equal(cfg.$comment, undefined);
+  assert.throws(() => loadConfig({ login: { successSelector: '' } }), /successSelector or login\.successUrlExcludes/);
   const min = loadConfig({ report: { url: 'x' } });
   assert.equal(min.login.timeoutMs, 45_000);
   assert.throws(() => loadConfig({ report: { mode: 'pdf' } }), /report\.mode/);
@@ -122,7 +131,10 @@ test('loadConfig applies defaults, strips $comment keys and validates', () => {
 });
 
 test('readEnv reports missing variables', () => {
-  assert.throws(() => readEnv({}), /FRANPOS_LOGIN_URL, FRANPOS_USERNAME, FRANPOS_PASSWORD/);
+  assert.throws(() => readEnv({}), /Missing env: FRANPOS_USERNAME, FRANPOS_PASSWORD$/);
+  assert.equal(readEnv({}, { partial: true }).loginUrl, DEFAULT_LOGIN_URL);
+  assert.deepEqual(missingEnv(readEnv({}, { partial: true }), { dryRun: false }), ['FRANPOS_USERNAME', 'FRANPOS_PASSWORD', 'API_URL', 'INVENTORY_IMPORT_SECRET']);
+  assert.deepEqual(missingEnv(readEnv({ FRANPOS_USERNAME: 'a', FRANPOS_PASSWORD: 'b' }, { partial: true }), { dryRun: true }), []);
   const o = readEnv({ FRANPOS_LOGIN_URL: 'https://x/login', FRANPOS_USERNAME: 'a', FRANPOS_PASSWORD: 'b', API_URL: 'https://api/' });
   assert.equal(o.apiUrl, 'https://api');
   assert.ok(o.configPath.endsWith('config.example.json'));
@@ -211,4 +223,20 @@ test('failures exit with a screenshot and a step name; record mode writes elemen
   const dump = JSON.parse(fs.readFileSync(path.join(outDir, 'elements-1-login.json'), 'utf8'));
   assert.ok(dump.inputs.some((i) => i.name === 'user_name'));
   assert.ok(fs.existsSync(path.join(outDir, 'step-3-report.png')));
+  // Typed values are never dumped (the password field sits on the login page).
+  assert.ok(!fs.readFileSync(path.join(outDir, 'elements-2-after-login.json'), 'utf8').includes('secret'));
+});
+
+test('a 2-step verification prompt after sign-in fails fast with a clear message; CI mode takes no screenshots', { skip: !chromium && 'chromium unavailable' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'franpos-2fa-'));
+  const real = loadConfig(path.join(here, '..', 'scripts', 'franpos-bot', 'config.example.json'));
+  const cfg = { ...real, login: { ...real.login, timeoutMs: 10_000 } };
+  const started = Date.now();
+  await assert.rejects(
+    runExport({ headless: true, screenshots: false, config: cfg, loginUrl: `${base}/User/SignIn`, username: 'bot@example.com', password: 'secret', apiUrl: base, importSecret: 's3cret', outDir: dir, browserType: chromium, log: () => {} }),
+    /\[login\] Franpos asked for a verification code/,
+  );
+  assert.ok(Date.now() - started < 9_000, 'should not wait for the login timeout');
+  assert.ok(!fs.existsSync(path.join(dir, 'last-error.png')));
+  assert.match(fs.readFileSync(path.join(dir, 'last-error.txt'), 'utf8'), /step: login/);
 });
