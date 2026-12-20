@@ -1,12 +1,21 @@
-// Every 30 min: pull inventory from the configured source and push changes to Shopify.
-// With INVENTORY_SOURCE=csv there is nothing to pull (the owner uploads exports to
+// Every 30 min.
+// Default (INVENTORY_WRITE_SHOPIFY_STOCK off): Franpos's native Shopify integration owns Shopify stock.
+// We only mirror Shopify into inventory_items and apply the owner's sourcing policies to existing
+// products; no quantities are written and no products are created.
+// Export-bot mode (INVENTORY_WRITE_SHOPIFY_STOCK=true): pull from INVENTORY_SOURCE and push changes to
+// Shopify. With INVENTORY_SOURCE=csv there is nothing to pull (exports arrive via
 // POST /api/inventory/import), so the cron only flushes pending Shopify pushes.
 import { route, requireCron } from '../../lib/http.js';
 import { env } from '../../lib/env.js';
-import { runSync, pushToShopify } from '../../lib/inventory/sync.js';
+import { runSync, pushToShopify, syncFromShopify } from '../../lib/inventory/sync.js';
 
 async function handler(req) {
   requireCron(req, env.cronSecret);
+  if (!env.inventory.writeShopifyStock) {
+    const mirrored = await syncFromShopify();
+    const pushed = await pushToShopify({ onlyChanged: true, writeStock: false });
+    return { ok: true, mode: 'shopify-owns-stock', mirrored: mirrored.upserted, policiesApplied: pushed.updated, skippedNotInShopify: pushed.skipped, failed: pushed.failed, errors: pushed.errors };
+  }
   const source = env.inventory.source;
   if (['csv', 'franpos-csv', 'franpos'].includes(source)) {
     const pushed = await pushToShopify({ onlyChanged: true });
