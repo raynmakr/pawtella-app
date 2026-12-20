@@ -13,29 +13,20 @@ sold as a special order, or should be hidden.
 Code: `lib/inventory/` (`source.js` adapters, `sync.js` logic), `api/inventory.js`, `api/cron/sync-inventory.js`,
 `lib/admin/sourcing.js`, `scripts/franpos-bot/`.
 
-## 0. Default mode: Franpos's native Shopify integration owns stock
+## 0. Who writes Shopify stock (`INVENTORY_WRITE_SHOPIFY_STOCK`)
 
-Franpos ships a Shopify integration (*Corporate Account → Settings → Third-Party Orders → Shopify*) that sends
-quantity-on-hand changes to Shopify and creates Shopify orders as Franpos tickets. When it is on, **Pawtella must
-not write Shopify stock**, or the two would overwrite each other. That is the default:
+- `true` (default): the export bot below is the stock source; Pawtella creates missing Shopify products and sets
+  depot quantities.
+- `false`: for Franpos's native Shopify integration (*Corporate Account → Settings → Third-Party Orders →
+  Shopify*, needs a corporate login and the integration enabled on the account; the College St store-level login
+  does not have it, Dec 2026). Pawtella then never writes Shopify quantities or creates products;
+  `/api/cron/sync-inventory` mirrors Shopify (`syncFromShopify`) and applies only sourcing policy (DENY/CONTINUE,
+  `special-order` tag, `pawtella.lead_days`, DRAFT for hidden), reporting missing items as `skippedNotInShopify`.
+  Back-in-stock alerts fire from the `inventory_levels/update` webhook. Recommended integration settings: Send QOH
+  to Shopify on, Enable Receiving Orders on, Send Orders to Shopify **off**, create/update products from Shopify on,
+  depot mapped to the Shopify "Toronto Depot" location, and turn the bot workflow off.
 
-- `INVENTORY_WRITE_SHOPIFY_STOCK` unset/false (default): Pawtella never sets Shopify quantities and never creates
-  Shopify products. `/api/cron/sync-inventory` mirrors Shopify into `inventory_items` (`syncFromShopify`) and then
-  applies only the owner's sourcing policy to existing products (inventory policy DENY/CONTINUE, `special-order`
-  tag, `pawtella.lead_days` metafield, DRAFT for hidden). Items Franpos has but Shopify lacks are reported as
-  `skippedNotInShopify`. Back-in-stock alerts fire from the `inventory_levels/update` webhook when available stock
-  goes from 0 to positive.
-- Keep the GitHub variable `FRANPOS_SYNC_ENABLED` unset so the export bot workflow stays off.
-- `INVENTORY_WRITE_SHOPIFY_STOCK=true`: the old mode below (Franpos CSV/bot → Pawtella → Shopify quantities).
-
-Recommended integration settings: Send QOH to Shopify **on**; Enable Receiving Orders **on**; Send Orders to Shopify
-**off** (otherwise every in-store ticket becomes a Shopify order, hits our `orders/paid` webhook and earns Paw
-Points/reserves stock as if it were online); Create Products in Franpos from Shopify **on**; Update Existing Products
-in Franpos from Shopify **on** (Shopify owns content). Map the Franpos depot to the Shopify "Toronto Depot" location.
-New products are created **in Shopify** with the same SKU as Franpos (Franpos only pushes products as Drafts, and only
-when it sends orders).
-
-## 1. Getting data out of Franpos (bot mode)
+## 1. Getting data out of Franpos
 
 We could not find a public Franpos inventory API (Nov 2026). Three ways in, chosen with `INVENTORY_SOURCE`:
 
@@ -248,6 +239,6 @@ policies, reservations and the digest keep working (`pushToShopify` is skipped).
 
 ## Environment variables
 
-`INVENTORY_WRITE_SHOPIFY_STOCK` (default false), `INVENTORY_SOURCE`, `INVENTORY_IMPORT_SECRET`, `FRANPOS_API_URL`, `FRANPOS_API_KEY`, `SHOPIFY_DEPOT_LOCATION_ID`
+`INVENTORY_WRITE_SHOPIFY_STOCK` (default true), `INVENTORY_SOURCE`, `INVENTORY_IMPORT_SECRET`, `FRANPOS_API_URL`, `FRANPOS_API_KEY`, `SHOPIFY_DEPOT_LOCATION_ID`
 (server); `FRANPOS_LOGIN_URL`, `FRANPOS_USERNAME`, `FRANPOS_PASSWORD`, `FRANPOS_EXPORT_CONFIG`, `API_URL`,
 `INVENTORY_IMPORT_SECRET` (bot).
