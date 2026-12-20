@@ -1,6 +1,15 @@
-# Hourly: log into the Franpos back office with Playwright, export the inventory CSV and post it to
+# Hourly: log into the Franpos back office (my.franpos.com) with Playwright, export the stock CSV and post it to
 # POST /api/inventory/import. Alternative host: a Railway cron service running the same command
 # (see docs/INVENTORY_SYNC.md).
+#
+# Setup (docs/INVENTORY_SYNC.md, section 2):
+#   Repository secrets: FRANPOS_USERNAME, FRANPOS_PASSWORD, INVENTORY_IMPORT_SECRET (same value as on Vercel).
+#   Optional: FRANPOS_LOGIN_URL (default https://my.franpos.com/User/SignIn), API_URL (default below).
+#   Run once by hand with "record" ticked, then with "dry_run", then set the repository variable
+#   FRANPOS_SYNC_ENABLED=true to turn the hourly schedule on. Until then scheduled runs are skipped, not failed.
+#
+# This repository is public, so anyone can read run logs and artifacts. The bot takes no screenshots in CI and
+# only error text and page link lists are uploaded; the exported CSV (costs, stock) never leaves the runner.
 name: Franpos inventory sync
 
 on:
@@ -12,6 +21,10 @@ on:
         description: 'Export only, do not post to the API'
         type: boolean
         default: false
+      record:
+        description: 'Record mode: save the link and button lists of each page (to find the export controls)'
+        type: boolean
+        default: false
 
 concurrency:
   group: franpos-inventory-sync
@@ -19,13 +32,14 @@ concurrency:
 
 jobs:
   export:
+    if: github.event_name == 'workflow_dispatch' || vars.FRANPOS_SYNC_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
@@ -36,14 +50,19 @@ jobs:
           FRANPOS_USERNAME: ${{ secrets.FRANPOS_USERNAME }}
           FRANPOS_PASSWORD: ${{ secrets.FRANPOS_PASSWORD }}
           FRANPOS_EXPORT_CONFIG: ${{ vars.FRANPOS_EXPORT_CONFIG || 'scripts/franpos-bot/config.example.json' }}
-          API_URL: ${{ secrets.API_URL }}
+          API_URL: ${{ secrets.API_URL || vars.API_URL || 'https://pawtella-app.vercel.app' }}
           INVENTORY_IMPORT_SECRET: ${{ secrets.INVENTORY_IMPORT_SECRET }}
-        run: node scripts/franpos-bot/export-inventory.mjs ${{ inputs.dry_run && '--dry-run' || '' }}
-      - name: Upload debug output
-        if: failure()
+        run: >-
+          node scripts/franpos-bot/export-inventory.mjs
+          ${{ (inputs.dry_run || inputs.record) && '--dry-run' || '' }}
+          ${{ inputs.record && '--record' || '' }}
+      - name: Upload debug output (error text and page link lists only)
+        if: failure() || inputs.record
         uses: actions/upload-artifact@v4
         with:
-          name: franpos-bot-out
-          path: scripts/franpos-bot/out/
+          name: franpos-bot-debug
+          path: |
+            scripts/franpos-bot/out/last-error.txt
+            scripts/franpos-bot/out/elements-*.json
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
